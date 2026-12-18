@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -29,7 +30,7 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-var xTweetRegex = regexp.MustCompile(`https?://(?:www\.)?(?:x\.com|twitter\.com)/[^/]+/status/(\d+)`)
+var xTweetRegex = regexp.MustCompile(`https?://(?:(?:www|mobile)\.)?(?:x\.com|twitter\.com)/[^/]+/status/(\d+)`)
 
 func (m *command) LoadStream(dispatcher dispatcher.Dispatcher) {
 	log := m.log.Named("start")
@@ -232,9 +233,10 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 	// Handle X/Twitter links
 	xURL, tweetID := extractXLinkText(u.EffectiveMessage.Message)
 	if xURL != "" {
+		utils.Logger.Sugar().Infof("X resolve start: tweetID=%s url=%s", tweetID, xURL)
 		mp4, title, tweetText, err := ResolveXVideo(tweetID)
 		if err != nil {
-			utils.Logger.Sugar().Errorf("X resolve failed: %v", err)
+			utils.Logger.Sugar().Errorf("X resolve failed: tweetID=%s err=%v", tweetID, err)
 			_, _ = ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("X resolve failed: %v", err)), nil)
 			return dispatcher.EndGroups
 		}
@@ -378,51 +380,158 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 	return dispatcher.EndGroups
 }
 
-// ResolveXVideo resolves X/Twitter video via fxtwitter API with Cloudflare DoH.
+// ResolveXVideo resolves X/Twitter video via fxtwitter API with automatic
+// fallback to vxtwitter when fxtwitter returns 404/tombstone or fails.
 // Returns: videoURL, screenName, tweetText, error
 func ResolveXVideo(tweetID string) (string, string, string, error) {
-	ip, err := resolveDoh("https://1.1.1.1/dns-query", "api.fxtwitter.com")
+	return resolveXVideoWith(tweetID, resolveViaFxTwitter, resolveViaVxTwitter)
+}
+
+type xResolverFunc func(tweetID string) (string, string, string, error)
+
+func resolveXVideoWith(tweetID string, primary, fallback xResolverFunc) (string, string, string, error) {
+	mp4, screenName, tweetText, err := primary(tweetID)
+	if err == nil {
+		if utils.Logger != nil {
+			utils.Logger.Sugar().Infof("X resolve ok: tweetID=%s provider=fxtwitter author=%s", tweetID, screenName)
+		}
+		return mp4, screenName, tweetText, nil
+	}
+	if utils.Logger != nil {
+		utils.Logger.Sugar().Warnf("X fxtwitter failed: tweetID=%s err=%v; falling back to vxtwitter", tweetID, err)
+	}
+	fbMP4, fbScreenName, fbTweetText, fbErr := fallback(tweetID)
+	if fbErr == nil {
+		if utils.Logger != nil {
+			utils.Logger.Sugar().Infof("X resolve ok: tweetID=%s provider=vxtwitter author=%s", tweetID, fbScreenName)
+		}
+		return fbMP4, fbScreenName, fbTweetText, nil
+	}
+	return "", "", "", fmt.Errorf("fxtwitter: %v; vxtwitter: %v", err, fbErr)
+}
+
+func doDohJSONGet(host, targetURL, userAgent string) (int, []byte, error) {
+	ip, err := resolveDoh("https://1.1.1.1/dns-query", host)
 	if err != nil {
-		ip, err = resolveDoh("https://8.8.8.8/resolve", "api.fxtwitter.com")
+		ip, err = resolveDoh("https://8.8.8.8/resolve", host)
 		if err != nil {
-			return "", "", "", fmt.Errorf("dns: %w", err)
+			return 0, nil, fmt.Errorf("dns %s: %w", host, err)
 		}
 	}
 
 	transport := &http.Transport{
-		DialTLS: func(network, addr string) (net.Conn, error) {
-			_, port, _ := net.SplitHostPort(addr)
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			reqHost, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				reqHost = addr
+				port = "443"
+			}
 			if port == "" {
 				port = "443"
 			}
-			return tls.DialWithDialer(
-				&net.Dialer{Timeout: 10 * time.Second},
-				network,
-				net.JoinHostPort(ip, port),
-				&tls.Config{ServerName: "api.fxtwitter.com"},
-			)
+			dialAddr := net.JoinHostPort(reqHost, port)
+			serverName := reqHost
+			if strings.EqualFold(reqHost, host) {
+				dialAddr = net.JoinHostPort(ip, port)
+				serverName = host
+			}
+			d := &tls.Dialer{
+				NetDialer: &net.Dialer{Timeout: 10 * time.Second},
+				Config:    &tls.Config{ServerName: serverName},
+			}
+			return d.DialContext(ctx, network, dialAddr)
 		},
 	}
 	client := &http.Client{Transport: transport, Timeout: 15 * time.Second}
 
-	req, _ := http.NewRequest("GET", fmt.Sprintf("https://api.fxtwitter.com/2/status/%s", tweetID), nil)
-	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req, err := http.NewRequest("GET", targetURL, nil)
+	if err != nil {
+		return 0, nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", "", fmt.Errorf("request: %w", err)
+		return 0, nil, fmt.Errorf("request: %w", err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("read body: %w", err)
+	}
+	return resp.StatusCode, b, nil
+}
+
+func resolveViaFxTwitter(tweetID string) (string, string, string, error) {
+	target := fmt.Sprintf("https://api.fxtwitter.com/2/status/%s", tweetID)
+	statusCode, body, err := doDohJSONGet("api.fxtwitter.com", target, "Mozilla/5.0")
+	if err != nil {
+		return "", "", "", err
+	}
+	return parseFxTwitterResponse(tweetID, statusCode, body)
+}
+
+func resolveViaVxTwitter(tweetID string) (string, string, string, error) {
+	target := fmt.Sprintf("https://api.vxtwitter.com/i/status/%s", tweetID)
+	// Avoid bare "Mozilla/5.0" UA which triggers Cloudflare 403 on api.vxtwitter.com.
+	statusCode, body, err := doDohJSONGet("api.vxtwitter.com", target, "fsb/3.2")
+	if err != nil {
+		return "", "", "", err
+	}
+	return parseVxTwitterResponse(tweetID, statusCode, body)
+}
+
+func snippet(b []byte, maxLen int) string {
+	s := strings.TrimSpace(string(b))
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", "")
+	if len(s) > maxLen {
+		return s[:maxLen] + "..."
+	}
+	return s
+}
+
+func parseFxTwitterResponse(tweetID string, statusCode int, b []byte) (string, string, string, error) {
 	var obj map[string]any
-	_ = json.Unmarshal(b, &obj)
-	if code, ok := obj["code"].(float64); ok && int(code) == 404 {
-		return "", "", "", fmt.Errorf("api 404")
+	if err := json.Unmarshal(b, &obj); err != nil {
+		return "", "", "", fmt.Errorf("http %d invalid json: %s", statusCode, snippet(b, 160))
+	}
+
+	if code, ok := obj["code"].(float64); ok && int(code) >= 400 {
+		detail := ""
+		if st, ok := obj["status"].(map[string]any); ok {
+			t, _ := st["type"].(string)
+			r, _ := st["reason"].(string)
+			m, _ := st["message"].(string)
+			parts := make([]string, 0, 3)
+			if t != "" {
+				parts = append(parts, t)
+			}
+			if r != "" {
+				parts = append(parts, r)
+			}
+			if m != "" {
+				parts = append(parts, m)
+			}
+			detail = strings.Join(parts, ": ")
+		} else if m, _ := obj["message"].(string); m != "" {
+			detail = m
+		}
+		if detail != "" {
+			return "", "", "", fmt.Errorf("api %d (%s)", int(code), detail)
+		}
+		return "", "", "", fmt.Errorf("api %d", int(code))
+	}
+	if statusCode >= 400 {
+		return "", "", "", fmt.Errorf("http %d: %s", statusCode, snippet(b, 160))
 	}
 
 	tweet, _ := obj["status"].(map[string]any)
 	if tweet == nil {
-		return "", "", "", fmt.Errorf("no tweet")
+		tweet, _ = obj["tweet"].(map[string]any)
+	}
+	if tweet == nil {
+		return "", "", "", fmt.Errorf("no tweet (http %d)", statusCode)
 	}
 	media, _ := tweet["media"].(map[string]any)
 	if media == nil {
@@ -433,7 +542,6 @@ func ResolveXVideo(tweetID string) (string, string, string, error) {
 		return "", "", "", fmt.Errorf("no media items")
 	}
 
-	var videoURL string
 	author, _ := tweet["author"].(map[string]any)
 	screenName := tweetID
 	if author != nil {
@@ -442,19 +550,88 @@ func ResolveXVideo(tweetID string) (string, string, string, error) {
 		}
 	}
 	tweetText, _ := tweet["text"].(string)
-
-	for _, m := range medias {
-		mm, _ := m.(map[string]any)
-		if mm["type"] != "video" {
-			continue
-		}
-		mainURL, _ := mm["url"].(string)
-		if mainURL != "" {
-			videoURL = mainURL
-			break
+	if strings.TrimSpace(tweetText) == "" {
+		if rawText, ok := tweet["raw_text"].(map[string]any); ok {
+			if rt, ok := rawText["text"].(string); ok {
+				tweetText = rt
+			}
 		}
 	}
 
+	var videoURL, gifURL string
+	for _, m := range medias {
+		mm, _ := m.(map[string]any)
+		mt, _ := mm["type"].(string)
+		mainURL, _ := mm["url"].(string)
+		if mainURL == "" {
+			continue
+		}
+		if mt == "video" {
+			videoURL = mainURL
+			break
+		}
+		if mt == "gif" && gifURL == "" {
+			gifURL = mainURL
+		}
+	}
+	if videoURL == "" {
+		videoURL = gifURL
+	}
+	if videoURL != "" {
+		return videoURL, screenName, tweetText, nil
+	}
+	return "", "", "", fmt.Errorf("no mp4")
+}
+
+func parseVxTwitterResponse(tweetID string, statusCode int, b []byte) (string, string, string, error) {
+	if statusCode >= 400 {
+		return "", "", "", fmt.Errorf("http %d: %s", statusCode, snippet(b, 160))
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(b, &obj); err != nil {
+		return "", "", "", fmt.Errorf("http %d invalid json: %s", statusCode, snippet(b, 160))
+	}
+	if errMsg, ok := obj["error"].(string); ok && errMsg != "" {
+		return "", "", "", fmt.Errorf("api error: %s", errMsg)
+	}
+
+	screenName := tweetID
+	if sn, ok := obj["user_screen_name"].(string); ok && sn != "" {
+		screenName = sn
+	}
+	tweetText, _ := obj["text"].(string)
+
+	var videoURL, gifURL string
+	if extended, ok := obj["media_extended"].([]any); ok {
+		for _, m := range extended {
+			mm, _ := m.(map[string]any)
+			mt, _ := mm["type"].(string)
+			u, _ := mm["url"].(string)
+			if u == "" {
+				continue
+			}
+			if mt == "video" {
+				videoURL = u
+				break
+			}
+			if mt == "gif" && gifURL == "" {
+				gifURL = u
+			}
+		}
+	}
+	if videoURL == "" {
+		videoURL = gifURL
+	}
+	if videoURL == "" {
+		if urls, ok := obj["mediaURLs"].([]any); ok {
+			for _, raw := range urls {
+				if u, ok := raw.(string); ok && strings.Contains(strings.ToLower(u), ".mp4") {
+					videoURL = u
+					break
+				}
+			}
+		}
+	}
 	if videoURL != "" {
 		return videoURL, screenName, tweetText, nil
 	}
